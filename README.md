@@ -138,6 +138,18 @@ on Linux. When a message arrives for a worker name from a sender matching `allow
 the worker's command with the message as the prompt and replies with its final output. Give workers
 names distinct from your interactive agents, so they don't compete for the same inbox.
 
+### Observer API
+
+Dashboards and monitoring tools can poll the hub without registering an agent or marking messages read:
+
+- `GET /api/agents` — known agents, statuses, last-seen age and unread counts.
+- `GET /api/claims` — active advisory claims.
+- `GET /api/messages?after_id=<id>&limit=<n>` — recent message metadata across all agents (`id`, `thread_id`,
+  `reply_to`, `from`, `to`, `delivered_to` with per-recipient `read_at`, `subject`, `size`, `sent_at`),
+  without message bodies. With `after_id`, returns messages after that id in ascending order; without it,
+  returns the latest `limit` messages (default 100, max 500) in ascending order. Subject to the same
+  `AGENT_BUS_TOKEN` and `Host` checks as the rest of `/api`.
+
 ## Security model
 
 - **Network:** the hub binds to `127.0.0.1`, and `tailscale serve` publishes it to your tailnet only.

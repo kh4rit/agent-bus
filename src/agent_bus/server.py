@@ -30,7 +30,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
 from agent_bus import __version__
-from agent_bus.store import BusError, Store, validate_name
+from agent_bus.store import BusError, Store, format_ts, validate_name
 
 log = logging.getLogger("agent_bus")
 
@@ -290,6 +290,34 @@ def _add_rest_routes(mcp: MCPServer, store: Store) -> None:
     @mcp.custom_route("/api/agents", methods=["GET"])
     async def agents(request: Request) -> JSONResponse:
         return JSONResponse(store.list_agents())
+
+    @mcp.custom_route("/api/messages", methods=["GET"])
+    async def rest_messages(request: Request) -> JSONResponse:
+        """Read-only observer feed across all agents: ?after_id=N&limit=N (limit capped at 500)."""
+        q = request.query_params
+        try:
+            after_id = int(q["after_id"]) if q.get("after_id") else None
+            limit = int(q["limit"]) if q.get("limit") else 100
+        except ValueError as e:
+            return err(400, str(e))
+        msgs = store.recent_messages(after_id=after_id, limit=limit)
+        return JSONResponse([
+            {
+                "id": m["id"],
+                "thread_id": m["thread_id"],
+                "reply_to": m["reply_to"],
+                "from": m["sender"],
+                "to": m["addressed_to"],
+                "delivered_to": [
+                    {"agent": d["agent"], "read_at": format_ts(d["read_at"]) if d["read_at"] is not None else None}
+                    for d in m["deliveries"]
+                ],
+                "subject": m["subject"],
+                "size": m["size"],
+                "sent_at": format_ts(m["created_at"]),
+            }
+            for m in msgs
+        ])
 
     @mcp.custom_route("/api/inbox", methods=["GET"])
     async def rest_inbox(request: Request) -> JSONResponse:

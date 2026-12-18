@@ -55,6 +55,11 @@ CREATE TABLE IF NOT EXISTS sessions (
 ALIAS_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{5,160}$")
 
 MAX_BODY = 64 * 1024
+MAX_RECENT_LIMIT = 500
+
+
+def format_ts(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
 class BusError(ValueError):
@@ -275,6 +280,57 @@ class Store:
             raise BusError(f"{viewer} is not part of thread {thread_id}")
         return [self._msg(r) for r in rows]
 
+    def recent_messages(self, after_id: int | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        """Metadata for recent messages across all agents, oldest first, without bodies or side effects.
+
+        With `after_id`, returns messages with a larger id in ascending order (a replayable cursor).
+        Without `after_id`, returns the latest `limit` messages in ascending order.
+        """
+        limit = max(1, min(limit, MAX_RECENT_LIMIT))
+        with self._lock:
+            if after_id is not None:
+                rows = self._db.execute(
+                    "SELECT id, thread_id, reply_to, sender, addressed_to, subject, length(body) AS size, created_at "
+                    "FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?",
+                    (after_id, limit),
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT id, thread_id, reply_to, sender, addressed_to, subject, length(body) AS size, created_at "
+                    "FROM messages ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+                rows.reverse()
+
+            deliveries_by_msg: dict[int, list[dict[str, Any]]] = {}
+            if rows:
+                ids = [r["id"] for r in rows]
+                placeholders = ",".join("?" for _ in ids)
+                drows = self._db.execute(
+                    f"SELECT message_id, agent, read_at FROM deliveries "
+                    f"WHERE message_id IN ({placeholders}) ORDER BY message_id, agent",
+                    ids,
+                ).fetchall()
+                for d in drows:
+                    deliveries_by_msg.setdefault(d["message_id"], []).append(
+                        {"agent": d["agent"], "read_at": d["read_at"]}
+                    )
+
+        return [
+            {
+                "id": r["id"],
+                "thread_id": r["thread_id"],
+                "reply_to": r["reply_to"],
+                "sender": r["sender"],
+                "addressed_to": r["addressed_to"],
+                "subject": r["subject"],
+                "size": r["size"],
+                "created_at": r["created_at"],
+                "deliveries": deliveries_by_msg.get(r["id"], []),
+            }
+            for r in rows
+        ]
+
     @staticmethod
     def _msg(r: sqlite3.Row) -> dict[str, Any]:
         out = {
@@ -284,7 +340,7 @@ class Store:
             "to": r["addressed_to"],
             "subject": r["subject"],
             "body": r["body"],
-            "sent_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(r["created_at"])),
+            "sent_at": format_ts(r["created_at"]),
         }
         if r["reply_to"] is not None:
             out["reply_to"] = r["reply_to"]

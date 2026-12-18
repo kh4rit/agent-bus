@@ -468,3 +468,149 @@ def test_version_and_update(hub_url, tmp_path):
     # the repository's own client is never overwritten
     dev = cli(hub_url, "update", home=home)
     assert "development checkout" in dev.stdout
+
+
+# -- observer endpoint ----------------------------------------------------------------
+
+
+def test_recent_messages_store():
+    s = Store(":memory:")
+    assert s.recent_messages() == []
+
+    for n in ("a@x", "b@x", "c@x"):
+        s.touch(n)
+    secret = "TOPSECRET-body-payload"
+    r1 = s.send("a@x", ["b@x", "c@x"], secret, subject="handoff")
+    s.inbox("b@x", limit=1)  # b@x reads it; c@x leaves it unread
+    r2 = s.send("b@x", ["a@x"], "reply body", subject="re: handoff", reply_to=r1["id"])
+    r3 = s.send("c@x", ["a@x"], "third")
+    r4 = s.send("a@x", ["b@x"], "fourth")
+    r5 = s.send("b@x", ["c@x"], "fifth")
+    ids = [r1["id"], r2["id"], r3["id"], r4["id"], r5["id"]]
+
+    # exact schema, deliveries read_at, and no body leak
+    all_msgs = s.recent_messages()
+    assert [m["id"] for m in all_msgs] == ids
+    expected_keys = {"id", "thread_id", "reply_to", "sender", "addressed_to", "subject", "size", "created_at", "deliveries"}
+    assert all(set(m) == expected_keys for m in all_msgs)
+    assert "TOPSECRET" not in json.dumps(all_msgs)
+
+    first, second = all_msgs[0], all_msgs[1]
+    assert first["sender"] == "a@x" and first["addressed_to"] == "b@x,c@x"
+    assert first["subject"] == "handoff" and first["size"] == len(secret) and first["reply_to"] is None
+    deliveries = {d["agent"]: d["read_at"] for d in first["deliveries"]}
+    assert set(deliveries) == {"b@x", "c@x"}
+    assert isinstance(deliveries["b@x"], float) and deliveries["c@x"] is None
+    assert second["reply_to"] == r1["id"] and second["thread_id"] == r1["thread_id"]
+
+    # ordering without after_id: latest N in ascending order
+    assert [m["id"] for m in s.recent_messages(limit=3)] == ids[2:]
+    assert [m["id"] for m in s.recent_messages(limit=0)] == [ids[-1]]
+
+    # cursor with after_id: ascending from after_id
+    assert [m["id"] for m in s.recent_messages(after_id=ids[1], limit=2)] == [ids[2], ids[3]]
+    assert [m["id"] for m in s.recent_messages(after_id=ids[3], limit=2)] == [ids[4]]
+    assert s.recent_messages(after_id=ids[4]) == []
+    assert [m["id"] for m in s.recent_messages(after_id=0)] == ids
+
+    # no side effects: last_seen and deliveries unchanged
+    s._db.execute("UPDATE agents SET last_seen = last_seen - 3600")
+    before_agents = dict(s._db.execute("SELECT name, last_seen FROM agents").fetchall())
+    before_deliveries = list(s._db.execute("SELECT message_id, agent, read_at FROM deliveries ORDER BY message_id, agent"))
+    s.recent_messages()
+    s.recent_messages(after_id=0)
+    assert dict(s._db.execute("SELECT name, last_seen FROM agents").fetchall()) == before_agents
+    assert list(s._db.execute("SELECT message_id, agent, read_at FROM deliveries ORDER BY message_id, agent")) == before_deliveries
+
+    # limit cap at 500
+    for i in range(500):
+        s.send("a@x", ["b@x"], f"bulk-{i}")
+    latest = s.recent_messages(limit=999)
+    assert len(latest) == 500
+    assert latest[0]["id"] == 6 and latest[-1]["id"] == 505
+    from_start = s.recent_messages(after_id=0, limit=999)
+    assert len(from_start) == 500
+    assert from_start[0]["id"] == 1 and from_start[-1]["id"] == 500
+
+
+def test_api_messages_observer(hub_url):
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    assert httpx2.get(f"{hub_url}/api/messages").status_code == 401
+    assert httpx2.get(f"{hub_url}/api/messages", headers={**auth, "Host": "evil.example.com"}).status_code == 421
+    assert httpx2.get(f"{hub_url}/api/messages", headers={**auth, "Host": "hub.example-tailnet.ts.net"}).status_code == 200
+    assert httpx2.get(f"{hub_url}/api/messages?after_id=bad", headers=auth).status_code == 400
+    assert httpx2.get(f"{hub_url}/api/messages?limit=bad", headers=auth).status_code == 400
+    assert httpx2.get(f"{hub_url}/api/messages?after_id=&limit=", headers=auth).status_code == 200
+
+    client = agentbus.Hub(hub_url, TOKEN)
+    baseline = httpx2.get(f"{hub_url}/api/messages?limit=1", headers=auth).json()
+    cursor = baseline[-1]["id"] if baseline else 0
+
+    secret = "CLASSIFIED-observer-secret"
+    m1 = client.send("obs1@mac", ["obs2@mac", "obs3@mac"], secret, subject="sync")
+    client.inbox("obs2@mac")  # obs2 reads; obs3 leaves unread
+    m2 = client.send("obs2@mac", ["obs1@mac"], "ack", reply_to=m1["id"])
+    m3 = client.send("obs3@mac", ["obs1@mac"], "later")
+
+    # passing X-Agent-Name must not register or touch it
+    r = httpx2.get(f"{hub_url}/api/messages?after_id={cursor}&limit=10",
+                   headers={**auth, "X-Agent-Name": "ghost-observer@mac"})
+    assert r.status_code == 200
+    assert "CLASSIFIED" not in r.text
+    rows = r.json()
+    assert [m["id"] for m in rows] == [m1["id"], m2["id"], m3["id"]]
+
+    expected_keys = {"id", "thread_id", "reply_to", "from", "to", "delivered_to", "subject", "size", "sent_at"}
+    assert all(set(m) == expected_keys for m in rows)
+    assert all("body" not in m for m in rows)
+
+    first, second = rows[0], rows[1]
+    assert first["from"] == "obs1@mac" and first["to"] == "obs2@mac,obs3@mac"
+    assert first["subject"] == "sync" and first["size"] == len(secret) and first["reply_to"] is None
+    assert first["sent_at"].endswith("Z")
+    dmap = {d["agent"]: d["read_at"] for d in first["delivered_to"]}
+    assert set(dmap) == {"obs2@mac", "obs3@mac"}
+    assert isinstance(dmap["obs2@mac"], str) and dmap["obs2@mac"].endswith("Z")
+    assert dmap["obs3@mac"] is None
+    assert second["reply_to"] == m1["id"] and second["thread_id"] == m1["thread_id"]
+
+    # ordering without after_id (latest 2 in ascending order) and cursor stepping
+    latest2 = httpx2.get(f"{hub_url}/api/messages?limit=2", headers=auth).json()
+    assert [m["id"] for m in latest2] == [m2["id"], m3["id"]]
+    step1 = httpx2.get(f"{hub_url}/api/messages?after_id={m1['id']}&limit=1", headers=auth).json()
+    assert [m["id"] for m in step1] == [m2["id"]]
+    step2 = httpx2.get(f"{hub_url}/api/messages?after_id={step1[-1]['id']}&limit=1", headers=auth).json()
+    assert [m["id"] for m in step2] == [m3["id"]]
+
+    # ghost observer was not created and obs3's message is still unread
+    assert "ghost-observer@mac" not in {a["name"] for a in client.agents()}
+    assert [m["id"] for m in client.inbox("obs3@mac", mark_read=False)] == [m1["id"]]
+
+
+async def test_api_messages_limit_cap_and_no_last_seen_change():
+    store = Store(":memory:")
+    for n in ("alpha@box", "beta@box"):
+        store.touch(n)
+    for i in range(505):
+        store.send("alpha@box", ["beta@box"], f"SECRET-PAYLOAD-{i}")
+
+    store._db.execute("UPDATE agents SET last_seen = last_seen - 3600")
+    before_agents = dict(store._db.execute("SELECT name, last_seen FROM agents").fetchall())
+    before_unread = store.unread_count("beta@box")
+
+    app = build_app(store, TOKEN)
+    headers = {"Authorization": f"Bearer {TOKEN}", "X-Agent-Name": "alpha@box"}
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+        r_latest = await client.get("/api/messages?limit=999", headers=headers)
+        r_cursor = await client.get("/api/messages?after_id=0&limit=999",
+                                    headers={"Authorization": f"Bearer {TOKEN}", "X-Agent-Name": "newcomer@box"})
+
+    assert r_latest.status_code == 200 and r_cursor.status_code == 200
+    assert "SECRET-PAYLOAD" not in r_latest.text and "SECRET-PAYLOAD" not in r_cursor.text
+    latest = r_latest.json()
+    cursor = r_cursor.json()
+    assert len(latest) == 500 and latest[0]["id"] == 6 and latest[-1]["id"] == 505
+    assert len(cursor) == 500 and cursor[0]["id"] == 1 and cursor[-1]["id"] == 500
+
+    assert dict(store._db.execute("SELECT name, last_seen FROM agents").fetchall()) == before_agents
+    assert store.unread_count("beta@box") == before_unread
